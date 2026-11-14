@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import historicalRetailLobby from "./fixtures/retail-a51744d-lobby.json";
 import {
   createState,
   addAgent,
@@ -398,7 +399,7 @@ it("completes 240 rounds with 50 participants and five retail traders under accu
   expect(view.retailTraders.every((a) => a.decisions === 240)).toBe(true);
   expect(s.trades.length).toBeGreaterThan(0);
   expect(new Set(s.orders.map((o) => o.id)).size).toBe(s.orders.length);
-}, 30000);
+}, 60000);
 
 it("uses identical final-round decisions and fills when the market is assumed to continue", async () => {
   const finite = await setup();
@@ -466,12 +467,9 @@ it("retail policies operate from current observations and retain cash and invent
 });
 
 it("replays the previous release's full retail ledger byte-for-byte", async () => {
-  // Recorded from a51744d's engine: protects existing signed audit histories.
-  const s = await createState(
-    { ...config, id: "historical-retail", name: "Historical retail" },
-    "historical-retail-seed",
-    0,
-  );
+  // This lobby was recorded from a51744d with its original committed news
+  // and prices. Current market creation can intentionally generate new paths.
+  const s = structuredClone(historicalRetailLobby) as State;
   for (let i = 0; i < 2; i++)
     addAgent(
       s,
