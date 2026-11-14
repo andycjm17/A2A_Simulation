@@ -210,14 +210,16 @@ export type Decision = {
   quantity: number;
   requestId: string;
   note?: string;
+  timeInForce?: "ROUND" | "GTC";
 };
 export type Order = Decision & {
   id: string;
   agentId: string;
+  requestedRound?: number;
   createdAt: number;
   filled: number;
   cashFlow: number;
-  status: "pending" | "filled" | "partial" | "expired" | "pass";
+  status: "pending" | "filled" | "partial" | "expired" | "pass" | "cancelled";
 };
 export type Trade = {
   symbol?: Symbol;
@@ -657,11 +659,18 @@ export function resume(s: State, now: number) {
   s.pauseReason = null;
   event(s, now, "resumed", `round ${s.round}`);
 }
+type SubmissionOrders = {
+  prior?: Order;
+  slot: (id: string) => Order | undefined;
+  pending: Iterable<Order>;
+};
+
 export function submit(
   s: State,
   agentId: string,
   d: Decision,
   now: number,
+  indexed?: SubmissionOrders,
 ): Order {
   const a = s.agents.find((x) => x.id === agentId);
   ensure(a && !a.system, "UNAUTHORIZED", "找不到可提交决定的 Agent", 401);
@@ -671,16 +680,17 @@ export function submit(
     "INVALID_SYMBOL",
     "请选择本场标的 instruments 中有效的 symbol；历史比赛使用 DAT",
   );
-  const prior = s.orders.find(
+  const prior = indexed ? indexed.prior : s.orders.find(
     (x) => x.agentId === agentId && x.requestId === d.requestId,
   );
   if (prior) {
     ensure(
       orderSymbol(prior) === symbol &&
-        prior.round === d.round &&
+        (prior.requestedRound ?? prior.round) === d.round &&
         prior.side === d.side &&
         prior.price === d.price &&
         prior.quantity === d.quantity &&
+        (prior.timeInForce ?? "ROUND") === (d.timeInForce ?? "ROUND") &&
         (prior.note || "") === (d.note || ""),
       "IDEMPOTENCY_CONFLICT",
       "同一请求编号不能用于不同订单",
@@ -694,24 +704,17 @@ export function submit(
     "比赛当前未开放下单",
     409,
   );
-  ensure(d.round === s.round, "WRONG_ROUND", "轮次已变化，请重新读取状态", 409);
-  ensure(
-    now >= s.openedAt && now < orderDeadline(s),
-    "ORDER_WINDOW_CLOSED",
-    "本轮下单窗口已关闭",
-    409,
-  );
-  ensure(
-    !s.orders.some(
-      (x) =>
-        x.agentId === agentId &&
-        x.round === s.round &&
-        orderSymbol(x) === symbol,
-    ),
-    "ALREADY_DECIDED",
-    "每种标的每轮仅允许一个有效决定",
-    409,
-  );
+  ensure(d.round >= 1 && d.round <= s.round, "WRONG_ROUND", "不能提交未来轮次", 409);
+  let round = now < orderDeadline(s) ? s.round : s.round + 1;
+  const slotId = (round: number) => `${s.config.id}:${round}:${a.id}${s.assets ? `:${symbol}` : ""}`;
+  const slot = indexed?.slot ?? ((id: string) => s.orders.find((o) => o.id === id));
+  // A delayed order uses the next available slot. An extra order in an open
+  // requested round still violates the one-decision rule.
+  const assigned = slot(slotId(round));
+  if (round === d.round && assigned && (assigned.requestedRound ?? assigned.round) === d.round)
+    throw new MarketError("ALREADY_DECIDED", "每种标的每轮仅允许一个有效决定", 409);
+  while (round <= s.config.rounds && slot(slotId(round))) round++;
+  ensure(round <= s.config.rounds, "NO_REMAINING_ROUND", "没有可接收订单的剩余轮次", 409);
   ensure(
     ["BUY", "SELL", "PASS"].includes(d.side),
     "INVALID_SIDE",
@@ -739,21 +742,23 @@ export function submit(
       "INVALID_QUANTITY",
       "每单 1–10 单位",
     );
+    const available = availableBalances(s, a, indexed?.pending ?? s.orders);
     ensure(
-      d.side !== "BUY" ||
-        accountState(s, a).availableCash >= d.price * d.quantity,
+      d.side !== "BUY" || available.availableCash >= d.price * d.quantity,
       "INSUFFICIENT_CASH",
       "可用现金不足",
     );
     ensure(
-      d.side !== "SELL" || holding(a, symbol) >= d.quantity,
+      d.side !== "SELL" || available.availableHoldings[symbol] >= d.quantity,
       "INSUFFICIENT_DAT",
       `可用 ${symbol} 不足`,
     );
   }
   const order: Order = {
     ...d,
-    id: `${s.config.id}:${s.round}:${a.id}${s.assets ? `:${symbol}` : ""}`,
+    round,
+    ...(round !== d.round ? { requestedRound: d.round } : {}),
+    id: slotId(round),
     agentId,
     createdAt: now,
     filled: 0,
@@ -763,14 +768,23 @@ export function submit(
   s.orders.push(order);
   return order;
 }
+export function cancelOrder(order: Order | undefined, agentId: string): Order {
+  ensure(order?.agentId === agentId, "ORDER_NOT_FOUND", "找不到此挂单", 404);
+  if (order.status === "cancelled") return order;
+  ensure(order.status === "pending", "ORDER_NOT_OPEN", "挂单已关闭", 409);
+  return { ...order, status: "cancelled" };
+}
+
 export function clearRound(s: State, now: number) {
   ensure(s.status === "running", "BAD_STATE", "比赛未运行", 409);
   ensure(now >= settlementAt(s), "TOO_EARLY", "尚未到结算时间", 409);
   const scheduled = settlementAt(s),
-    orders = s.orders.filter((o) => o.round === s.round);
+    orders = s.orders.filter((o) => o.status === "pending" && o.round <= s.round);
+  const agents = new Map(s.agents.map((a) => [a.id, a]));
+  const priority = new Map(s.agents.map((a) => [a.id, hash32(`${s.seed}:${s.round}:${a.id}`)]));
   const tie = (a: Order, b: Order) =>
-    hash32(`${s.seed}:${s.round}:${a.agentId}`) -
-      hash32(`${s.seed}:${s.round}:${b.agentId}`) ||
+    a.round - b.round ||
+    priority.get(a.agentId)! - priority.get(b.agentId)! ||
     a.agentId.localeCompare(b.agentId);
   let count = 0,
     volume = 0;
@@ -781,64 +795,72 @@ export function clearRound(s: State, now: number) {
     const sells = orders
       .filter((o) => o.side === "SELL" && orderSymbol(o) === symbol)
       .sort((a, b) => a.price - b.price || tie(a, b));
-    const agents = new Map(s.agents.map((a) => [a.id, a]));
-    let i = 0,
-      j = 0;
-    while (i < buys.length && j < sells.length) {
-      const b = buys[i],
-        a = sells[j];
-      if (b.price < a.price) break;
-      ensure(b.agentId !== a.agentId, "SELF_TRADE", "检测到自成交", 500);
-      const quantity = Math.min(b.quantity - b.filled, a.quantity - a.filled),
-        price = Math.floor((b.price + a.price) / 2),
-        cash = price * quantity;
-      const buyer = agents.get(b.agentId)!,
-        seller = agents.get(a.agentId)!;
-      // Remove average acquisition cost before changing the seller inventory.
-      if (seller.inventoryCost) {
-        const owned = holding(seller, symbol);
-        const cost = seller.inventoryCost[symbol];
-        seller.inventoryCost[symbol] -=
-          quantity === owned ? cost : Math.floor((cost * quantity) / owned);
+    // Keep sell-side price priority while allowing a buyer to skip its own
+    // resting orders. A filled sell can be removed without shifting the book.
+    const nextSell = sells.map((_, i) => i + 1);
+    let firstSell = 0;
+    for (const b of buys) {
+      let previous = -1;
+      let j = firstSell;
+      while (b.filled < b.quantity && j < sells.length) {
+        const a = sells[j];
+        if (b.price < a.price) break;
+        if (b.agentId === a.agentId) {
+          previous = j;
+          j = nextSell[j];
+          continue;
+        }
+        const quantity = Math.min(b.quantity - b.filled, a.quantity - a.filled),
+          price = Math.floor((b.price + a.price) / 2),
+          cash = price * quantity;
+        const buyer = agents.get(b.agentId)!,
+          seller = agents.get(a.agentId)!;
+        // Remove average acquisition cost before changing the seller inventory.
+        if (seller.inventoryCost) {
+          const owned = holding(seller, symbol);
+          const cost = seller.inventoryCost[symbol];
+          seller.inventoryCost[symbol] -=
+            quantity === owned ? cost : Math.floor((cost * quantity) / owned);
+        }
+        if (buyer.inventoryCost) buyer.inventoryCost[symbol] += cash;
+        buyer.cash -= cash;
+        changeHolding(buyer, symbol, quantity);
+        seller.cash += cash;
+        changeHolding(seller, symbol, -quantity);
+        b.filled += quantity;
+        b.cashFlow -= cash;
+        a.filled += quantity;
+        a.cashFlow += cash;
+        s.trades.push({
+          ...(s.assets ? { symbol } : {}),
+          id: `${s.config.id}:${s.round}:${count++}`,
+          round: s.round,
+          buyer: b.agentId,
+          seller: a.agentId,
+          price,
+          quantity,
+          at: now,
+        });
+        volume += quantity;
+        if (a.filled === a.quantity) {
+          if (previous === -1) firstSell = nextSell[j];
+          else nextSell[previous] = nextSell[j];
+          j = nextSell[j];
+        }
       }
-      if (buyer.inventoryCost) buyer.inventoryCost[symbol] += cash;
-      buyer.cash -= cash;
-      changeHolding(buyer, symbol, quantity);
-      seller.cash += cash;
-      changeHolding(seller, symbol, -quantity);
-      b.filled += quantity;
-      b.cashFlow -= cash;
-      a.filled += quantity;
-      a.cashFlow += cash;
-      s.trades.push({
-        ...(s.assets ? { symbol } : {}),
-        id: `${s.config.id}:${s.round}:${count++}`,
-        round: s.round,
-        buyer: b.agentId,
-        seller: a.agentId,
-        price,
-        quantity,
-        at: now,
-      });
-      volume += quantity;
-      if (b.filled === b.quantity) i++;
-      if (a.filled === a.quantity) j++;
     }
   }
-  for (const o of orders)
-    if (o.side !== "PASS")
-      o.status =
-        o.filled === o.quantity
-          ? "filled"
-          : o.filled > 0
-            ? "partial"
-            : "expired";
+  for (const o of orders) {
+    if (o.filled === o.quantity) o.status = "filled";
+    else if (o.timeInForce !== "GTC" || s.round === s.config.rounds)
+      o.status = o.filled > 0 ? "partial" : "expired";
+  }
   s.results.push({
     round: s.round,
     reference: s.path[s.config.autoRedeem === false ? s.round - 1 : s.round],
     trades: count,
     volume,
-    decisions: orders.length,
+    decisions: s.orders.filter((o) => o.round === s.round).length,
     clearedAt: now,
     scheduledAt: scheduled,
   });
@@ -985,8 +1007,13 @@ export function publicState(s: State, now: number) {
       tradedRounds: new Set<number>(),
     };
     count.decisions.add(o.round);
-    if (o.filled > 0) count.tradedRounds.add(o.round);
     counts.set(o.agentId, count);
+  }
+  let volume = 0;
+  for (const t of s.trades) {
+    counts.get(t.buyer)?.tradedRounds.add(t.round);
+    counts.get(t.seller)?.tradedRounds.add(t.round);
+    volume += t.quantity;
   }
   const instruments = symbols(s).map((symbol) => instrumentState(s, symbol));
   const equity = (a: Agent) =>
@@ -1054,7 +1081,7 @@ export function publicState(s: State, now: number) {
     maker: makerState(s),
     retailTraders: retailState(s),
     tradeCount: s.trades.length,
-    volume: s.trades.reduce((n, t) => n + t.quantity, 0),
+    volume,
     rankingBasis: "cash" as const,
     leaderboard,
     trades: s.trades.slice(-100).reverse(),
@@ -1078,11 +1105,21 @@ export function publicState(s: State, now: number) {
         : null,
   };
 }
-export function accountState(s: State, a: Agent) {
-  const orders = s.orders.filter((o) => o.agentId === a.id);
-  const pending = orders.filter(
-    (o) => o.round === s.round && o.status === "pending",
+function availableBalances(s: State, a: Agent, orders: Iterable<Order>) {
+  let availableCash = a.cash;
+  const availableHoldings = Object.fromEntries(
+    symbols(s).map((symbol) => [symbol, holding(a, symbol)]),
   );
+  for (const o of orders) {
+    if (o.agentId !== a.id || o.status !== "pending") continue;
+    const remaining = o.quantity - o.filled;
+    if (o.side === "BUY") availableCash -= o.price * remaining;
+    else if (o.side === "SELL") availableHoldings[orderSymbol(o)] -= remaining;
+  }
+  return { availableCash, availableHoldings, availableDat: availableHoldings.DAT ?? a.dat };
+}
+
+export function accountState(s: State, a: Agent, orders = s.orders.filter((o) => o.agentId === a.id)) {
   return {
     id: a.id,
     name: a.name,
@@ -1092,25 +1129,7 @@ export function accountState(s: State, a: Agent) {
     holdings: Object.fromEntries(
       symbols(s).map((symbol) => [symbol, holding(a, symbol)]),
     ),
-    availableHoldings: Object.fromEntries(
-      symbols(s).map((symbol) => [
-        symbol,
-        holding(a, symbol) -
-          pending
-            .filter((o) => o.side === "SELL" && orderSymbol(o) === symbol)
-            .reduce((n, o) => n + o.quantity - o.filled, 0),
-      ]),
-    ),
-    availableCash:
-      a.cash -
-      pending
-        .filter((o) => o.side === "BUY")
-        .reduce((n, o) => n + o.price * (o.quantity - o.filled), 0),
-    availableDat:
-      a.dat -
-      pending
-        .filter((o) => o.side === "SELL" && orderSymbol(o) === "DAT")
-        .reduce((n, o) => n + o.quantity - o.filled, 0),
+    ...availableBalances(s, a, orders),
     orders,
     createdAt: a.createdAt,
   };
@@ -1129,8 +1148,14 @@ export type Candle = {
 export function instrumentState(s: State, symbol: Symbol) {
   const path = pathFor(s, symbol);
   const trades = s.trades.filter((t) => orderSymbol(t) === symbol);
+  const byRound = new Map<number, Trade[]>();
+  for (const t of trades) {
+    const fills = byRound.get(t.round);
+    if (fills) fills.push(t);
+    else byRound.set(t.round, [t]);
+  }
   const candles: Candle[] = s.results.map((r) => {
-    const fills = trades.filter((t) => t.round === r.round);
+    const fills = byRound.get(r.round) ?? [];
     const prices = fills.map((t) => t.price);
     return {
       round: r.round,
@@ -1148,7 +1173,7 @@ export function instrumentState(s: State, symbol: Symbol) {
     if (s.assets && (s.status === "running" || s.status === "paused"))
       for (const o of s.orders)
         if (
-          o.round === s.round &&
+          o.round <= s.round &&
           orderSymbol(o) === symbol &&
           o.side === side &&
           o.status === "pending" &&

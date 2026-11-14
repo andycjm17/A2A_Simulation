@@ -421,6 +421,7 @@ export default function App() {
                 busy={busy}
                 action={action}
                 saveKey={saveKey}
+                refreshAccount={setAccount}
                 logout={() => {
                   sessionStorage.removeItem(`agent-key:${id}`);
                   setKey("");
@@ -774,6 +775,7 @@ function AgentView({
   busy,
   action,
   saveKey,
+  refreshAccount,
   logout,
   connect,
 }: {
@@ -784,6 +786,7 @@ function AgentView({
   busy: boolean;
   action: Act;
   saveKey: (v: string) => void;
+  refreshAccount: (account: Account) => void;
   logout: () => void;
   connect: () => void;
 }) {
@@ -794,7 +797,7 @@ function AgentView({
     [restore, setRestore] = useState(""),
     [show, setShow] = useState(false),
     [fresh, setFresh] = useState(false);
-  const captureSession = useSessionGuard([id]);
+  const captureSession = useSessionGuard([id, apiKey]);
   const normalizedName = name.trim().toLocaleLowerCase();
   const nameTaken = !!normalizedName && (
     duplicateName === normalizedName ||
@@ -901,12 +904,18 @@ function AgentView({
                   <th>{rich("m19a69d1e71")}</th>
                   <th>{rich("m5bffd9af3e")}</th>
                   <th>{rich("m6320b4a872")}</th>
+                  <th>{t("orderActions")}</th>
                 </tr>
               </thead>
               <tbody>
                 {[...account.orders].reverse().map((o) => (
                   <tr key={o.id}>
-                    <td>R{o.round}</td>
+                    <td>
+                      R{o.round}
+                      {o.requestedRound !== undefined && (
+                        <div className="hint">{rich("orderRequestedRound", [o.requestedRound])}</div>
+                      )}
+                    </td>
                     <td>{assetName(o.symbol ?? "DAT", s?.config)}</td>
                     <td>{o.side}</td>
                     <td>{o.side === "PASS" ? "—" : money(o.price)}</td>
@@ -920,8 +929,26 @@ function AgentView({
                           partial: t("m06d51d949d"),
                           expired: t("m4d330ca4cf"),
                           pass: t("m17b6ab8fa6"),
+                          cancelled: t("orderCancelled"),
                         }[o.status]
                       }
+                    </td>
+                    <td>
+                      {o.status === "pending" && (
+                        <button
+                          type="button"
+                          className="textbutton"
+                          disabled={busy}
+                          onClick={() => action(async () => {
+                            const current = captureSession();
+                            await api(`/api/markets/${id}/cancel`, apiKey, { orderId: o.id });
+                            const updated = await api(`/api/markets/${id}/account`, apiKey);
+                            if (current()) refreshAccount(updated);
+                          })}
+                        >
+                          {t("cancelOrder")}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

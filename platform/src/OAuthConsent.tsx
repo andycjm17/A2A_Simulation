@@ -29,7 +29,7 @@ const permissions: Record<string, { title: string; detail: string }> = {
   },
   "trade:write": {
     title: "Submit simulated trades",
-    detail: "Submit BUY, SELL or PASS decisions for this Agent. Orders can change its simulated balances and competition ranking.",
+    detail: "Submit BUY, SELL or PASS decisions and cancel open orders for this Agent. Orders can change its simulated balances and competition ranking.",
   },
 };
 

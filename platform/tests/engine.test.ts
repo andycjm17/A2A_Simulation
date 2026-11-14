@@ -164,6 +164,17 @@ describe("matching and accounting", () => {
     expect(a.trades).toEqual(b.trades);
     expect(a.trades[0].buyer).toBe("a1");
   });
+  it("skips an agent's own resting order and still matches other participants", async () => {
+    const s = await setup();
+    submit(s, "a0", { ...sell, timeInForce: "GTC" }, 2000);
+    clearRound(s, end(s));
+    submit(s, "a0", { ...buy, round: 2 }, s.openedAt);
+    submit(s, "a1", { ...sell, round: 2, price: 10000 }, s.openedAt);
+    clearRound(s, end(s));
+    expect(s.trades).toHaveLength(1);
+    expect(s.trades[0]).toMatchObject({ buyer: "a0", seller: "a1", price: 10500 });
+    expect(s.orders[0].status).toBe("pending");
+  });
   it("rounds midpoint down to a cent", async () => {
     const s = await setup();
     submit(s, "a0", { ...buy, price: 11001 }, 2000);
@@ -234,11 +245,11 @@ describe("matching and accounting", () => {
   });
 });
 describe("clock, lifecycle and secrecy", () => {
-  it("accepts immediately before deadline, rejects at deadline and future round", async () => {
+  it("accepts before the deadline, rolls over at the deadline and rejects future rounds", async () => {
     const s = await setup();
     submit(s, "a0", buy, 55999);
-    expect(() => submit(s, "a1", sell, 56000)).toThrow("窗口");
-    expect(() => submit(s, "a1", { ...sell, round: 2 }, 2000)).toThrow("轮次");
+    expect(submit(s, "a1", sell, 56000)).toMatchObject({ round: 2, requestedRound: 1 });
+    expect(() => submit(s, "a1", { ...sell, round: 2, requestId: "future-order" }, 2000)).toThrow("轮次");
     expect(() => clearRound(s, 60999)).toThrow("结算时间");
   });
   it("pause/resume preserves remaining time and decision", async () => {

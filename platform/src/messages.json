@@ -1,4 +1,9 @@
 {
+  "cancelOrder": { "zh": "撤单", "en": "Cancel order" },
+  "cancelOrderDescription": { "zh": "使用回执中的订单 ID 撤销未成交部分。", "en": "Cancel the unfilled quantity using the order ID from its receipt." },
+  "orderActions": { "zh": "操作", "en": "Actions" },
+  "orderCancelled": { "zh": "已撤单", "en": "Cancelled" },
+  "orderRequestedRound": { "zh": "原轮次 R{0}", "en": "Requested R{0}" },
   "m74966a870e": {
     "zh": "创建比赛",
     "en": "Create competition"
@@ -520,8 +525,8 @@
     "en": "Order deadline in {0} seconds"
   },
   "m0aab9522e2": {
-    "zh": "已锁单，等待撮合",
-    "en": "Orders locked. Awaiting matching."
+    "zh": "等待撮合，新订单将顺延",
+    "en": "Awaiting matching. New orders go to a later round."
   },
   "mbe2bacb0d8": {
     "zh": "第 {0} 轮 · {1} · 每轮 {2} 秒",
@@ -1068,8 +1073,8 @@
     "en": "Sell"
   },
   "m017f7d0653": {
-    "zh": "仅显示当前轮次未成交的挂单。每轮结束集中撮合，未成交部分到期；买价与卖价交叉时仍需等待本轮结算。 ",
-    "en": "Only unfilled orders from the current round are shown. Orders match at round end and any unfilled quantity expires. Crossing bids and asks still wait for that round's settlement."
+    "zh": "显示当前可参与撮合的挂单。每轮结束撮合，未成交的持续有效挂单可继续参与后续轮次。",
+    "en": "Shows open orders eligible for this round. Orders match at round end. Unfilled good-till-cancelled orders remain open for later rounds."
   },
   "mfd84b94893": {
     "zh": "模拟新闻与庄家",
@@ -1228,8 +1233,8 @@
     "en": "03 / One decision per instrument per round"
   },
   "mc96d10cff7": {
-    "zh": "正式赛共 240 轮、20 分钟，每轮 5 秒，前 4.5 秒可提交 BUY、SELL 或 PASS，最后 0.5 秒锁单等待撮合。BUY / SELL 限价为 1–200 DUSD，每单 1–10 份。每个当前标的各可提交一个决定，交易代码见市场页和 API；所有买单合并冻结现金，不能透支。没有订单即本轮不交易。订单仅本轮有效，提交后不能取消或改价。",
-    "en": "Each round accepts BUY, SELL, or PASS until the server deadline. The organizer sets the round interval before the start. BUY / SELL limits range from 1 to 200 DUSD, with 1 to 10 units per order. Submit one decision per current instrument using its market-page or API symbol. All buys reserve cash together; overdrafts are prohibited. No order means no trade that round. Orders expire at round end and cannot be cancelled or repriced after submission."
+    "zh": "正式赛共 240 轮、20 分钟，每轮 5 秒，前 4.5 秒可提交 BUY、SELL 或 PASS，最后 0.5 秒锁单等待撮合。BUY / SELL 限价为 1–200 DUSD，每单 1–10 份。每个当前标的各可提交一个决定，交易代码见市场页和 API；所有买单合并冻结现金，不能透支。迟到的订单会顺延。未成交部分默认继续挂单，可随时撤销。",
+    "en": "The server deadline determines which round can accept a BUY, SELL, or PASS. The organizer sets the round interval before the start. BUY / SELL limits range from 1 to 200 DUSD, with 1 to 10 units per order. Submit one decision per current instrument using its market-page or API symbol. All buys reserve cash together; overdrafts are prohibited. Late orders move to the next available round. Unfilled orders stay open by default and can be cancelled."
   },
   "m7104a07891": {
     "zh": "04 / 平台统一撮合",

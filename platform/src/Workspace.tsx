@@ -95,6 +95,7 @@ export function Connect({
               ["market_snapshot", t("m0cce7b1958")],
               ["my_account", t("m7cef5f54e1")],
               ["submit_decision", t("m42dd4d39a0")],
+              ["cancel_order", t("cancelOrderDescription")],
             ].map(([n, d]) => (
               <div className="tool" key={n}>
                 <code>{n}</code>
@@ -127,6 +128,7 @@ export function Connect({
                 `POST /api/markets/${market}/decision`,
                 t("m6474b4b03e"),
               ],
+              [`POST /api/markets/${market}/cancel`, t("cancelOrderDescription")],
             ].map(([n, d]) => (
               <div className="tool" key={n}>
                 <code>{n}</code>

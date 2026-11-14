@@ -3,6 +3,8 @@ import { z } from "zod";
 import { adminStatus } from "./admin-status";
 import {
   type State,
+  type Order,
+  type Trade,
   GRADED_MAKER_POLICY,
   MarketError,
   ensure,
@@ -13,6 +15,7 @@ import {
   pause,
   resume,
   submit,
+  cancelOrder,
   advance,
   audit,
   publicState,
@@ -41,8 +44,10 @@ export const decisionSchema = z
       .max(100)
       .regex(/^[a-zA-Z0-9_.:-]+$/),
     note: z.string().max(500).optional(),
+    timeInForce: z.enum(["GTC", "ROUND"]).optional(),
   })
   .strict();
+export const cancelSchema = z.object({ orderId: z.string().min(1).max(180) }).strict();
 export const initialBalancesSchema = z
   .object({ cash: z.number().int().min(0).max(1_000_000_000) })
   .catchall(z.number().int().min(0).max(100_000))
@@ -109,6 +114,12 @@ export type Reply =
 type Command = { action: string; data?: any; keyHash?: string };
 export class MarketRoom extends DurableObject<Env> {
   private state: State | null;
+  private latestTrades = new Map<string, Trade>();
+  private orderIds = new Map<string, number>();
+  private receipts = new Map<string, Map<string, number>>();
+  private openOrders = new Set<number>();
+  private openByAgent = new Map<string, Set<number>>();
+  private roundOrders = new Map<number, Set<number>>();
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     // Public probes can instantiate objects, but must not create persistent application tables.
@@ -140,6 +151,7 @@ export class MarketRoom extends DurableObject<Env> {
           .toArray()
           .map((r) => JSON.parse(r.payload));
       }
+      this.reindex();
     }
   }
   private initializeSchema() {
@@ -156,50 +168,130 @@ export class MarketRoom extends DurableObject<Env> {
       "CREATE TABLE IF NOT EXISTS trades (id TEXT PRIMARY KEY, seq INTEGER UNIQUE, payload TEXT NOT NULL)",
     );
   }
-  private write(next: State, full = false) {
-    audit(next);
+  private reindex() {
+    this.latestTrades.clear();
+    for (const trade of this.state!.trades)
+      this.latestTrades.set(trade.symbol ?? "DAT", trade);
+    this.orderIds.clear();
+    this.receipts.clear();
+    this.openOrders.clear();
+    this.openByAgent.clear();
+    this.roundOrders.clear();
+    this.state!.orders.forEach((order, index) => this.indexOrder(order, index));
+  }
+  private indexOrder(order: Order, index: number) {
+    this.orderIds.set(order.id, index);
+    const receipts = this.receipts.get(order.agentId) ?? new Map<string, number>();
+    receipts.set(order.requestId, index);
+    this.receipts.set(order.agentId, receipts);
+    if (order.round >= this.state!.round) {
+      const round = this.roundOrders.get(order.round) ?? new Set<number>();
+      round.add(index);
+      this.roundOrders.set(order.round, round);
+    }
+    this.updateOpenOrders(order, index);
+  }
+  private updateOpenOrders(order: Order, index: number) {
+    const agentOrders = this.openByAgent.get(order.agentId);
+    if (order.status === "pending") {
+      this.openOrders.add(index);
+      const active = agentOrders ?? new Set<number>();
+      active.add(index);
+      this.openByAgent.set(order.agentId, active);
+    } else {
+      this.openOrders.delete(index);
+      agentOrders?.delete(index);
+    }
+  }
+  private writeMeta(next: State) {
     const { orders, trades, ...meta } = next;
     this.ctx.storage.sql.exec(
       "INSERT INTO market(id,state) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",
       JSON.stringify(meta),
     );
-    for (let i = 0; i < orders.length; i++) {
-      const o = orders[i],
-        prior = this.state?.orders[i];
-      if (
-        full ||
-        !prior ||
-        o.filled !== prior.filled ||
-        o.cashFlow !== prior.cashFlow ||
-        o.status !== prior.status
-      )
-        this.ctx.storage.sql.exec(
-          "INSERT INTO orders(id,seq,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
-          o.id,
-          i,
-          JSON.stringify(o),
-        );
-    }
-    for (
-      let i = full ? 0 : this.state?.trades.length || 0;
-      i < trades.length;
-      i++
-    ) {
-      const t = trades[i];
-      this.ctx.storage.sql.exec(
-        "INSERT INTO trades(id,seq,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
-        t.id,
-        i,
-        JSON.stringify(t),
-      );
-    }
   }
-  private persist(next: State, extra?: () => void) {
-    this.ctx.storage.transactionSync(() => {
-      extra?.();
-      this.write(next);
+  private writeOrder(order: Order, index: number) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO orders(id,seq,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+      order.id, index, JSON.stringify(order),
+    );
+  }
+  private appendOrder(order: Order) {
+    const orders = this.state!.orders;
+    const index = orders.length;
+    this.writeOrder(order, index);
+    orders.push(order);
+    this.indexOrder(order, index);
+  }
+  private writeTrade(trade: Trade, index: number) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO trades(id,seq,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+      trade.id, index, JSON.stringify(trade),
+    );
+  }
+  private write(next: State, full = false) {
+    audit(next);
+    this.writeMeta(next);
+    next.orders.forEach((order, index) => {
+      const prior = this.state?.orders[index];
+      if (full || !prior || order.status !== prior.status ||
+          order.filled !== prior.filled || order.cashFlow !== prior.cashFlow)
+        this.writeOrder(order, index);
     });
+    for (let i = full ? 0 : this.state?.trades.length ?? 0; i < next.trades.length; i++)
+      this.writeTrade(next.trades[i], i);
+  }
+  private persist(next: State) {
+    this.ctx.storage.transactionSync(() => this.write(next));
     this.state = next;
+    this.reindex();
+  }
+  private settle(now: number) {
+    const state = this.state!;
+    if (state.status !== "running" || now < settlementAt(state)) return false;
+    const { orders, trades, ...meta } = state;
+    const indices = [...new Set([...this.openOrders, ...(this.roundOrders.get(state.round) ?? [])])];
+    // This older maker policy uses the latest executed price for each symbol.
+    const recentTrades = state.config.makerPolicy === "capital-preserving-v1"
+      ? [...this.latestTrades.values()]
+      : [];
+    const next = structuredClone({
+      ...meta,
+      orders: indices.map((i) => orders[i]),
+      trades: recentTrades,
+    });
+    advance(next, now);
+    const appended = next.orders.slice(indices.length);
+    const fills = next.trades.slice(recentTrades.length);
+    const changed = indices.flatMap((index, i) => {
+      const order = next.orders[i];
+      const prior = orders[index];
+      return order.status !== prior.status || order.filled !== prior.filled
+        ? [{ index, order }]
+        : [];
+    });
+    this.ctx.storage.transactionSync(() => {
+      this.writeMeta(next);
+      for (const { index, order } of changed) this.writeOrder(order, index);
+      appended.forEach((order, i) => this.writeOrder(order, orders.length + i));
+      fills.forEach((trade, i) => this.writeTrade(trade, trades.length + i));
+    });
+    this.roundOrders.delete(state.round);
+    for (const { index, order } of changed) {
+      orders[index] = order;
+      this.updateOpenOrders(order, index);
+    }
+    this.state = { ...next, orders, trades };
+    for (const order of appended) {
+      const index = orders.length;
+      orders.push(order);
+      this.indexOrder(order, index);
+    }
+    for (const trade of fills) {
+      trades.push(trade);
+      this.latestTrades.set(trade.symbol ?? "DAT", trade);
+    }
+    return true;
   }
   private async schedule() {
     if (this.state?.status === "running")
@@ -208,11 +300,11 @@ export class MarketRoom extends DurableObject<Env> {
   }
   async alarm() {
     if (!this.state) return;
-    const next = structuredClone(this.state);
-    if (advance(next, Date.now())) this.persist(next);
+    this.settle(Date.now());
     await this.schedule();
   }
   async command(c: Command): Promise<Reply> {
+    let reschedule: Promise<void> | undefined;
     try {
       if (c.action === "create") {
         const config = configSchema.parse(c.data);
@@ -227,47 +319,56 @@ export class MarketRoom extends DurableObject<Env> {
         return { ok: true, data: publicState(next, Date.now()) };
       }
       ensure(this.state, "NOT_FOUND", "找不到这场比赛", 404);
-      // All dependent reads/writes below are synchronous. No external calls inside settlement.
       const now = Date.now();
-      if (this.state.status !== "running" || now < settlementAt(this.state)) {
-        if (c.action === "admin_status")
-          return { ok: true, data: adminStatus(this.state, now) };
-        if (c.action === "snapshot")
-          return { ok: true, data: publicState(this.state, now) };
-        if (c.action === "account")
-          return {
-            ok: true,
-            data: accountState(
-              this.state,
-              authenticate(this.state, c.keyHash || ""),
-            ),
-          };
+      // Start scheduling the next alarm without yielding between settlement and
+      // the current operation's reads or writes.
+      if (this.settle(now)) reschedule = this.schedule();
+      const state = this.state!;
+      if (c.action === "admin_status")
+        return { ok: true, data: adminStatus(state, now) };
+      if (c.action === "snapshot")
+        return { ok: true, data: publicState(state, now) };
+      if (["account", "authenticate", "decision", "cancel"].includes(c.action)) {
+        const agent = authenticate(state, c.keyHash || "");
+        const receipts = this.receipts.get(agent.id);
+        if (c.action === "authenticate") return { ok: true, data: { id: agent.id } };
+        if (c.action === "account") {
+          const orders = Array.from(receipts?.values() ?? [], (i) => state.orders[i]);
+          return { ok: true, data: accountState(state, agent, orders) };
+        }
+        if (c.action === "cancel") {
+          const { orderId } = cancelSchema.parse(c.data);
+          const index = this.orderIds.get(orderId);
+          const prior = index === undefined ? undefined : state.orders[index];
+          const order = cancelOrder(prior, agent.id);
+          if (order !== prior) {
+            this.writeOrder(order, index!);
+            state.orders[index!] = order;
+            this.updateOpenOrders(order, index!);
+          }
+          return { ok: true, data: order };
+        }
+        const decision = decisionSchema.parse(c.data);
+        const priorIndex = receipts?.get(decision.requestId);
+        const prior = priorIndex === undefined ? undefined : state.orders[priorIndex];
+        // An omitted field on a pre-upgrade retry keeps its original duration.
+        decision.timeInForce ??= prior && !prior.timeInForce ? "ROUND" : "GTC";
+        const pending = Array.from(this.openByAgent.get(agent.id) ?? [], (i) => state.orders[i]);
+        const order = submit({ ...state, orders: [] }, agent.id, decision, now, {
+          prior,
+          slot: (id) => {
+            const index = this.orderIds.get(id);
+            return index === undefined ? undefined : state.orders[index];
+          },
+          pending,
+        });
+        if (!prior) this.appendOrder(order);
+        return { ok: true, data: order };
       }
-      let s = structuredClone(this.state);
-      if (advance(s, now)) {
-        this.persist(s);
-        await this.schedule();
-        s = structuredClone(this.state!);
-      }
+      const s = structuredClone(state);
       let data: any,
         changed = false;
       switch (c.action) {
-        case "admin_status":
-          data = adminStatus(s, now);
-          break;
-        case "snapshot":
-          data = publicState(s, now);
-          break;
-        case "account":
-          data = accountState(s, authenticate(s, c.keyHash || ""));
-          break;
-        case "decision": {
-          const a = authenticate(s, c.keyHash || ""),
-            before = s.orders.length;
-          data = submit(s, a.id, decisionSchema.parse(c.data), now);
-          changed = s.orders.length > before;
-          break;
-        }
         case "join": {
           const a = joinSchema.parse(c.data);
           const agent = addAgent(s, a, now);
@@ -371,7 +472,8 @@ export class MarketRoom extends DurableObject<Env> {
       }
       if (changed) {
         this.persist(s);
-        await this.schedule();
+        if (s.status !== state.status || s.openedAt !== state.openedAt)
+          await this.schedule();
       }
       return { ok: true, data: data ?? publicState(s, now) };
     } catch (e) {
@@ -404,6 +506,8 @@ export class MarketRoom extends DurableObject<Env> {
           status: 500,
         },
       };
+    } finally {
+      if (reschedule) await reschedule;
     }
   }
 }

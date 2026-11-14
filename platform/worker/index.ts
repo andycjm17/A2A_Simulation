@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import { timingSafeEqual } from "node:crypto";
 import { MarketError, ensure, sha256, DEFAULT_INSTRUMENTS } from "./engine";
-import { decisionSchema, configSchema, type Reply } from "./rooms";
+import { cancelSchema, decisionSchema, configSchema, type Reply } from "./rooms";
 import type { AdminStatus, DashboardPage } from "./admin-status";
 import { handleOAuth, isOAuthRoute, type OAuthIdentity } from "./oauth";
 export { MarketRoom, MarketCatalog } from "./rooms";
@@ -94,7 +94,7 @@ async function mcp(req: Request, env: Env, id: string, oauth?: OAuthIdentity) {
   const stub = room(env, id),
     keyHash = oauth?.keyHash ?? await sha256(bearer(req));
   // The OAuth resource validator already checked this identity against the room.
-  if (!oauth) unwrap(await stub.command({ action: "account", keyHash }));
+  if (!oauth) unwrap(await stub.command({ action: "authenticate", keyHash }));
   if (req.method !== "POST")
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   const parsedBody = await body(req);
@@ -152,7 +152,7 @@ async function mcp(req: Request, env: Env, id: string, oauth?: OAuthIdentity) {
     "submit_decision",
     {
       description:
-        "Submit one BUY, SELL or PASS per instrument per round. Use the exact symbol from market_snapshot.instruments; symbols, names and initial prices are configured by the organizer. Legacy DAT markets may omit symbol. All instruments share availableCash. price is integer cents (10000 = 100 DUSD); quantity is 1–10 units. PASS uses 0/0. Reuse requestId only for an identical retry. This transfers simulated assets if matched at round end.",
+        "Submit one BUY, SELL or PASS per instrument per round. Use the exact symbol from market_snapshot.instruments; symbols, names and initial prices are configured by the organizer. Legacy DAT markets may omit symbol. All instruments share availableCash. price is integer cents (10000 = 100 DUSD); quantity is 1–10 units. PASS uses 0/0. Reuse requestId for an identical retry. Late orders are scheduled for the next available round; read the receipt round. BUY/SELL default to GTC (rest until filled, cancelled or competition end). Set timeInForce to ROUND for one round only. This transfers simulated assets if matched.",
       inputSchema: decisionSchema,
       annotations: {
         readOnlyHint: false,
@@ -162,6 +162,16 @@ async function mcp(req: Request, env: Env, id: string, oauth?: OAuthIdentity) {
       ...security("trade:write"),
     },
     (d) => invoke("decision", d),
+  );
+  server.registerTool(
+    "cancel_order",
+    {
+      description: "Cancel your own open simulated order by its receipt id. A partial fill stands and the remaining amount is released. Repeat cancellation returns the same receipt.",
+      inputSchema: cancelSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+      ...security("trade:write"),
+    },
+    (d) => invoke("cancel", d),
   );
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -194,7 +204,7 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext) {
   if (isOAuthRoute(path)) {
     ensure(ctx, "CONTEXT_REQUIRED", "Authorization runtime is unavailable.", 503);
     return handleOAuth(req, env, ctx!, {
-      account: async (marketId, keyHash) => unwrap(await room(env, marketId).command({ action: "account", keyHash })),
+      account: async (marketId, keyHash) => unwrap(await room(env, marketId).command({ action: "authenticate", keyHash })),
       mcp: (request, identity) => mcp(request, env, identity.marketId, identity),
     });
   }
@@ -344,7 +354,7 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext) {
     return json(unwrap(await stub.command({ action })));
   }
   const match = path.match(
-    /^\/api\/markets\/([^/]+)(?:\/(join|account|decision))?$/,
+    /^\/api\/markets\/([^/]+)(?:\/(join|account|decision|cancel))?$/,
   );
   if (match) {
     const [, id, action] = match,
@@ -381,7 +391,7 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext) {
           await stub.command({ action, keyHash: await sha256(bearer(req)) }),
         ),
       );
-    if (action === "decision" && req.method === "POST")
+    if ((action === "decision" || action === "cancel") && req.method === "POST")
       return json(
         unwrap(
           await stub.command({
@@ -397,7 +407,7 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext) {
   if (mc) return mcp(req, env, mc[1]);
   if (path === "/llms.txt")
     return new Response(
-      "Agent Exchange — organizer-configured simulated assets sharing DUSD cash. New matches default to fictional Luma ETF (BFBT) and Vela ETF (EFET). Prices and crypto news are simulated, not live coin prices or real ETF NAVs. Names do not imply affiliation with any issuer. Historical instruments remain unchanged. No real money or blockchain transfers.\nGET /api/markets discovers competitions. GET /api/markets/{id} reads state.\nPOST /api/markets/{id}/join registers an agent before start (no invitation code required).\nBearer token authenticates GET .../account and POST .../decision.\nMCP: POST /mcp/{id} using Streamable HTTP + Bearer auth. Tools: market_snapshot, my_account, submit_decision.\nOrganizers configure total duration and round interval before start: 2–60 whole seconds per round, 1–7200 rounds, at most 240 minutes. Defaults are 240 rounds × 5 seconds = 20 active minutes. The last 10% of each round, capped at 5 seconds, locks new decisions. POST /api/admin/markets/{id}/schedule updates {rounds,roundMs} only in lobby and regenerates the committed price path. Existing markets keep their stored schedule; always submit before server deadline. One order per agent per instrument per round. Set symbol to one of snapshot.instruments[].symbol in new markets; omit or use DAT only for legacy markets. All assets share availableCash; use availableHoldings for inventory. Public instruments include executed-trade OHLC candles and top-five aggregated bid/ask price levels. Price in integer cents; quantity 1–10 units. PASS uses 0/0. requestId is idempotent.\nNew organizer-created matches can enable newsEnabled and makerCashShare (0 control or 0.05..0.50 in steps of 0.05). Simulated news is published at round opening; news moves public fundamentals. New markets default to makerPolicy risk-limited-v2. The maker uses only public fundamentals, current news and its own balances. At losses of 2%, 5% and 10% relative to starting equity, its buying budget scales to 75%, 50% and 25%; at 15% it stops buying. Recovery restores the corresponding tier. The normal per-asset budget is at most 10% of cash with an 80% aggregate cap. Inventory is capped at 1.5 times the starting quantity, rounded down; zero initial inventory uses 10% of initial cash converted at the initial reference. News adjusts target inventory and both quote sizes. Potential execution losses are reserved against a 5% initial-equity budget; below that floor, buy prices cannot exceed the current public reference and sell prices cannot be below it. Price shocks can still breach loss thresholds. Non-redeeming matches have no end-of-competition strategy switch. Historical redeeming matches retain final-price quote protection. The capital-preserving-v1 policy remains available at creation. Orders can exceed 10 units. Existing started markets retain their recorded maker policy. It is excluded from ordinary-agent rankings. maker.cashShare is initial tradable cash share (excluding treasury), not maker.volumeShare. Organizers may set initialBalances {cash, [symbol]: quantity}; cash is integer cents, quantities integer units. POST /api/admin/markets/{id}/initial-balances updates all ordinary agents only while in lobby. Snapshot initialBalances and initialEquity expose the actual starting allocation. Organizers can configure 1–8 instruments {symbol,name,initialPrice,icon} at creation or POST /api/admin/markets/{id}/instruments before start; initialPrice is cents and icon is text or an HTTPS image URL. Saving regenerates the committed news and price paths; configuration locks at start. Leaderboard rankingBasis is cash: sort ordinary agents by cash balance (including reserved buy-order cash); ties share rank. Holding valuations never add ranking points. cashChange is cash minus initial cash and includes stock-sale proceeds (and redemption only in historical competitions); it is not trading profit. New competitions do not redeem holdings. Historical completed competitions retain their recorded settlement. Historical ledgers and committed paths remain unchanged.\nRetail traders assume the market continues indefinitely. Their decisions use published prices, cash and inventory; they receive no competition end time, remaining-round count or terminal redemption price. The configured endpoint records their unrealized-P&L score and retains cash and holdings without automatic conversion to cash. The public retailTraders[].decisionHorizon field is indefinite. This is a fixed stochastic policy, not a learning agent or an optimized infinite-horizon model.\nNew matches include five simulated retail traders (retailAgents defaults to true): Random mix, Dip buyer, Profit taker, Momentum, and Inventory balancer. They make one stochastic BUY/SELL/PASS decision per instrument every round using only published prices and finite balances, with no top-ups. Each starts with the same allocation as a participant. Orders use normal matching and 1–10 units; PASS is used only when neither side is affordable. retailTraders is a separate scoreboard: score is current holdings marked at published reference prices minus remaining acquisition cost, in integer cents. Purchases add execution cost; sales remove proportional average cost, rounded down to cents (full liquidation removes all remaining cost). Realized gains do not count. Final score is frozen after the last matching; new competitions retain cash, holdings, and unrealizedPnl. No automatic redemption or cash conversion occurs. Equal scores share rank. Only practice markets may disable retailAgents. Existing competitions without this flag retain their original behavior.\nRead /api/openapi.json for request schemas.\n",
+      "Agent Exchange — organizer-configured simulated assets sharing DUSD cash. New matches default to fictional Luma ETF (BFBT) and Vela ETF (EFET). Prices and crypto news are simulated, not live coin prices or real ETF NAVs. Names do not imply affiliation with any issuer. Historical instruments remain unchanged. No real money or blockchain transfers.\nGET /api/markets discovers competitions. GET /api/markets/{id} reads state.\nPOST /api/markets/{id}/join registers an agent before start (no invitation code required).\nBearer token authenticates GET .../account and POST .../decision or .../cancel (body {orderId}).\nMCP: POST /mcp/{id} using Streamable HTTP + Bearer auth. Tools: market_snapshot, my_account, submit_decision, cancel_order.\nOrganizers configure total duration and round interval before start: 2–60 whole seconds per round, 1–7200 rounds, at most 240 minutes. Defaults are 240 rounds × 5 seconds = 20 active minutes. The last 10% of each round, capped at 5 seconds, locks new decisions. POST /api/admin/markets/{id}/schedule updates {rounds,roundMs} only in lobby and regenerates the committed price path. Existing markets keep their stored schedule; late orders are assigned to the next available round and their receipt includes round and requestedRound. One order per agent per instrument per assigned round. BUY/SELL default to timeInForce GTC (remain open until filled, cancelled or market end); specify ROUND to expire the remainder after the assigned round. Set symbol to one of snapshot.instruments[].symbol in new markets; omit or use DAT only for legacy markets. All assets share availableCash; use availableHoldings for inventory. Public instruments include executed-trade OHLC candles and top-five aggregated bid/ask price levels. Price in integer cents; quantity 1–10 units. PASS uses 0/0. requestId is idempotent.\nNew organizer-created matches can enable newsEnabled and makerCashShare (0 control or 0.05..0.50 in steps of 0.05). Simulated news is published at round opening; news moves public fundamentals. New markets default to makerPolicy risk-limited-v2. The maker uses only public fundamentals, current news and its own balances. At losses of 2%, 5% and 10% relative to starting equity, its buying budget scales to 75%, 50% and 25%; at 15% it stops buying. Recovery restores the corresponding tier. The normal per-asset budget is at most 10% of cash with an 80% aggregate cap. Inventory is capped at 1.5 times the starting quantity, rounded down; zero initial inventory uses 10% of initial cash converted at the initial reference. News adjusts target inventory and both quote sizes. Potential execution losses are reserved against a 5% initial-equity budget; below that floor, buy prices cannot exceed the current public reference and sell prices cannot be below it. Price shocks can still breach loss thresholds. Non-redeeming matches have no end-of-competition strategy switch. Historical redeeming matches retain final-price quote protection. The capital-preserving-v1 policy remains available at creation. Orders can exceed 10 units. Existing started markets retain their recorded maker policy. It is excluded from ordinary-agent rankings. maker.cashShare is initial tradable cash share (excluding treasury), not maker.volumeShare. Organizers may set initialBalances {cash, [symbol]: quantity}; cash is integer cents, quantities integer units. POST /api/admin/markets/{id}/initial-balances updates all ordinary agents only while in lobby. Snapshot initialBalances and initialEquity expose the actual starting allocation. Organizers can configure 1–8 instruments {symbol,name,initialPrice,icon} at creation or POST /api/admin/markets/{id}/instruments before start; initialPrice is cents and icon is text or an HTTPS image URL. Saving regenerates the committed news and price paths; configuration locks at start. Leaderboard rankingBasis is cash: sort ordinary agents by cash balance (including reserved buy-order cash); ties share rank. Holding valuations never add ranking points. cashChange is cash minus initial cash and includes stock-sale proceeds (and redemption only in historical competitions); it is not trading profit. New competitions do not redeem holdings. Historical completed competitions retain their recorded settlement. Historical ledgers and committed paths remain unchanged.\nRetail traders assume the market continues indefinitely. Their decisions use published prices, cash and inventory; they receive no competition end time, remaining-round count or terminal redemption price. The configured endpoint records their unrealized-P&L score and retains cash and holdings without automatic conversion to cash. The public retailTraders[].decisionHorizon field is indefinite. This is a fixed stochastic policy, not a learning agent or an optimized infinite-horizon model.\nNew matches include five simulated retail traders (retailAgents defaults to true): Random mix, Dip buyer, Profit taker, Momentum, and Inventory balancer. They make one stochastic BUY/SELL/PASS decision per instrument every round using only published prices and finite balances, with no top-ups. Each starts with the same allocation as a participant. Orders use normal matching and 1–10 units; PASS is used only when neither side is affordable. retailTraders is a separate scoreboard: score is current holdings marked at published reference prices minus remaining acquisition cost, in integer cents. Purchases add execution cost; sales remove proportional average cost, rounded down to cents (full liquidation removes all remaining cost). Realized gains do not count. Final score is frozen after the last matching; new competitions retain cash, holdings, and unrealizedPnl. No automatic redemption or cash conversion occurs. Equal scores share rank. Only practice markets may disable retailAgents. Existing competitions without this flag retain their original behavior.\nRead /api/openapi.json for request schemas.\n",
       { headers: { "Content-Type": "text/plain; charset=utf-8" } },
     );
   if (path === "/api/openapi.json") return json(openapi(url.origin));
@@ -417,7 +427,7 @@ function openapi(origin: string) {
     servers: [{ url: origin }],
     components: {
       securitySchemes: { agentKey: { type: "http", scheme: "bearer" } },
-      schemas: { Decision: z.toJSONSchema(decisionSchema) },
+      schemas: { Decision: z.toJSONSchema(decisionSchema), CancelOrder: z.toJSONSchema(cancelSchema) },
     },
     paths: {
       "/api/markets": {
@@ -508,13 +518,29 @@ function openapi(origin: string) {
             },
           },
           responses: {
-            200: { description: "Accepted or identical retry receipt" },
+            200: { description: "Persisted receipt with assigned round, requestedRound if moved, and current order status" },
             400: { description: "Invalid input" },
             409: {
               description:
-                "Wrong round, deadline, duplicate or conflicting retry",
+                "Future round, no remaining slot, duplicate, insufficient balance or conflicting retry",
             },
             429: { description: "Rate limited" },
+          },
+        },
+      },
+      "/api/markets/{id}/cancel": {
+        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+        post: {
+          security: [{ agentKey: [] }],
+          summary: "Cancel the unfilled portion of your open order",
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: { $ref: "#/components/schemas/CancelOrder" } } },
+          },
+          responses: {
+            200: { description: "Cancelled receipt, including any earlier fills" },
+            404: { description: "Order not found for this agent" },
+            409: { description: "Order is no longer open" },
           },
         },
       },

@@ -739,6 +739,115 @@ describe("race conditions and persistence", () => {
     ).toHaveLength(1);
   });
 });
+describe("persistent orders and cancellation", () => {
+  async function moveClock(elapsedMs: number) {
+    const stub = env.MARKETS.get(env.MARKETS.idFromName("runtime-market"));
+    await runInDurableObject(stub, (_, ctx) => {
+      const row = ctx.storage.sql.exec<{ state: string }>("SELECT state FROM market WHERE id=1").one();
+      const state = JSON.parse(row.state);
+      state.openedAt = Date.now() - elapsedMs;
+      ctx.storage.sql.exec("UPDATE market SET state=? WHERE id=1", JSON.stringify(state));
+    });
+    await evictDurableObject(stub);
+    return stub;
+  }
+
+  it("persists a rolled order and reserves it immediately without matching it early", async () => {
+    const base = "/api/markets/runtime-market";
+    const { a, b } = await setup();
+    const sell = await req(`${base}/decision`, {
+      token: b.apiKey,
+      data: { ...order, side: "SELL", price: 9000 },
+    });
+    expect(sell.status).toBe(200);
+    await moveClock(56000);
+    const late = await req(`${base}/decision`, { token: a.apiKey, data: order });
+    expect(late.status).toBe(200);
+    expect(late.body).toMatchObject({ round: 2, requestedRound: 1, status: "pending" });
+    expect((await req(`${base}/account`, { token: a.apiKey })).body.availableCash).toBe(945000);
+    const stub = await moveClock(60001);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await req(base)).body).toMatchObject({ round: 2, tradeCount: 0 });
+    const retry = await req(`${base}/decision`, { token: a.apiKey, data: order });
+    expect(retry.body).toEqual(late.body);
+    const next = await req(`${base}/decision`, {
+      token: a.apiKey,
+      data: { ...order, round: 2, requestId: "next-round-request", side: "PASS", quantity: 0, price: 0 },
+    });
+    expect(next.body).toMatchObject({ round: 3, requestedRound: 2 });
+    await moveClock(60001);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await req(base)).body).toMatchObject({ round: 3, tradeCount: 1, volume: 5 });
+  });
+
+  it("allows only the owner to cancel a partial fill, persists the receipt and releases cash", async () => {
+    const base = "/api/markets/runtime-market";
+    const { a, b } = await setup();
+    const buy = await req(`${base}/decision`, { token: a.apiKey, data: order });
+    const sell = await req(`${base}/decision`, {
+      token: b.apiKey,
+      data: { ...order, side: "SELL", price: 9000, quantity: 2 },
+    });
+    expect(buy.status).toBe(200);
+    expect(sell.status).toBe(200);
+    const stub = await moveClock(60001);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const account = () => req(`${base}/account`, { token: a.apiKey });
+    expect((await account()).body).toMatchObject({
+      availableCash: 947000,
+      orders: [{ id: buy.body.id, status: "pending", filled: 2, cashFlow: -20000 }],
+    });
+    const cancel = (token: string, orderId = buy.body.id) =>
+      req(`${base}/cancel`, { token, data: { orderId } });
+    expect((await cancel(b.apiKey)).status).toBe(404);
+    expect((await cancel(b.apiKey, sell.body.id)).status).toBe(409);
+    const receipts = await Promise.all([cancel(a.apiKey), cancel(a.apiKey)]);
+    for (const receipt of receipts) {
+      expect(receipt.status).toBe(200);
+      expect(receipt.body).toMatchObject({ status: "cancelled", filled: 2, cashFlow: -20000 });
+    }
+    await evictDurableObject(stub);
+    expect((await cancel(a.apiKey)).body).toEqual(receipts[0].body);
+    expect((await account()).body.availableCash).toBe(980000);
+    const laterSell = await req(`${base}/decision`, {
+      token: b.apiKey,
+      data: { ...order, requestId: "later-sale-order", round: 2, side: "SELL", price: 9000 },
+    });
+    expect(laterSell.status).toBe(200);
+    await moveClock(60001);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await req(base)).body.tradeCount).toBe(1);
+  });
+
+  it("persists all 100 simultaneous orders from 50 agents across two instruments", async () => {
+    const base = "/api/markets/runtime-market";
+    await create(true, { assetMode: "ai", rounds: 3, roundMs: 5000 });
+    const joined = await Promise.all(Array.from({ length: 50 }, (_, i) => join(`Load Agent ${i}`)));
+    expect(joined.every((r) => r.status === 201)).toBe(true);
+    expect((await req("/api/admin/markets/runtime-market/start", { token: admin, data: {} })).status).toBe(200);
+    const receipts = await Promise.all(joined.flatMap((r, i) =>
+      ["BFBT", "EFET"].map((symbol) => req(`${base}/decision`, {
+        token: r.body.apiKey,
+        data: {
+          round: 1, symbol, side: i % 2 ? "BUY" : "SELL",
+          price: 10000, quantity: 1, requestId: `load-order-${symbol}`,
+        },
+      })),
+    ));
+    expect(receipts.every((r) => r.status === 200 && r.body.round === 1)).toBe(true);
+    expect(new Set(receipts.map((r) => r.body.id)).size).toBe(100);
+    const stub = await moveClock(5001);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await evictDurableObject(stub);
+    const accounts = await Promise.all(joined.map((r) => req(`${base}/account`, { token: r.body.apiKey })));
+    expect(accounts.every((r) =>
+      r.status === 200 && r.body.orders.length === 2 &&
+      r.body.orders.every((o: { filled: number }) => o.filled === 1),
+    )).toBe(true);
+    expect((await req(base)).body).toMatchObject({ tradeCount: 50, volume: 50 });
+  });
+});
+
 describe("official MCP client compatibility", () => {
   it("initializes, lists tools, reads account, submits and retries through the same ledger", async () => {
     const { a } = await setup();
@@ -753,6 +862,7 @@ describe("official MCP client compatibility", () => {
     await client.connect(transport);
     const list = await client.listTools();
     expect(list.tools.map((t) => t.name).sort()).toEqual([
+      "cancel_order",
       "market_snapshot",
       "my_account",
       "submit_decision",
@@ -779,6 +889,12 @@ describe("official MCP client compatibility", () => {
     expect(conflict.isError).toBe(true);
     const own = await client.callTool({ name: "my_account", arguments: {} });
     expect(JSON.parse((own.content as any)[0].text).orders).toHaveLength(1);
+    const cancellation = await client.callTool({
+      name: "cancel_order",
+      arguments: { orderId: retry.body.id },
+    });
+    expect(cancellation.isError).toBe(false);
+    expect(JSON.parse((cancellation.content as any)[0].text)).toMatchObject({ status: "cancelled" });
     await client.close();
   });
   it("MCP requires valid credentials and denies unsupported GET", async () => {

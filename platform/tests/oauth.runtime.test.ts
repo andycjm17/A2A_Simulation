@@ -210,11 +210,11 @@ describe("ChatGPT browser OAuth MCP compatibility", () => {
     await client.connect(transport);
     try {
       const list = await client.listTools();
-      expect(list.tools.map(tool => tool.name).sort()).toEqual(["market_snapshot", "my_account", "submit_decision"]);
+      expect(list.tools.map(tool => tool.name).sort()).toEqual(["cancel_order", "market_snapshot", "my_account", "submit_decision"]);
       expect(list.tools.find(tool => tool.name === "submit_decision")?.annotations?.readOnlyHint).toBe(false);
       // Validate the raw protocol: older SDK clients may strip unknown tool fields.
       const rawList = await rpc(authorized.token.access_token, "tools/list");
-      for (const [name, scope] of [["market_snapshot", "market:read"], ["my_account", "account:read"], ["submit_decision", "trade:write"]]) {
+      for (const [name, scope] of [["market_snapshot", "market:read"], ["my_account", "account:read"], ["submit_decision", "trade:write"], ["cancel_order", "trade:write"]]) {
         const tool = rawList.data.result.tools.find((item: { name: string }) => item.name === name);
         expect(tool.securitySchemes).toEqual([{ type: "oauth2", scopes: [scope] }]);
         expect(tool._meta.securitySchemes).toEqual(tool.securitySchemes);
